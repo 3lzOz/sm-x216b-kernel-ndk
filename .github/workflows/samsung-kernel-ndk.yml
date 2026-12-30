@@ -1,0 +1,399 @@
+name: Samsung SM-X216B Kernel Analysis & Android NDK Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_mode:
+        description: 'مصدر ملف الكيرنل / السوفتوير'
+        required: true
+        type: choice
+        default: 'auto'
+        options:
+          - auto
+          - url
+          - local
+      device_model:
+        description: 'موديل جهاز سامسونج'
+        required: true
+        type: string
+        default: 'SM-X216B'
+      region_csc:
+        description: 'رمز المنطقة (CSC)'
+        required: true
+        type: string
+        default: 'EGY'
+      firmware_version:
+        description: 'كود إصدار الفلاشة (PDA/CSC/CP/PDA)'
+        required: true
+        type: string
+        default: 'X216BXXSEEZK3/X216BOJMEEZK3/X216BXXSEEZK2/X216BXXSEEZK3'
+      manual_url:
+        description: 'رابط مباشر لملف boot.img أو boot.img.lz4 أو AP.tar.md5 أو Image (عند اختيار url)'
+        required: false
+        type: string
+        default: ''
+      local_file:
+        description: 'مسار الملف داخل المستودع (عند اختيار local)'
+        required: false
+        type: string
+        default: 'firmware/boot.img'
+      c_source:
+        description: 'مسار ملف الـ C المراد بناؤه'
+        required: true
+        type: string
+        default: 'src/main.c'
+      output_binary:
+        description: 'اسم الملف التنفيذي الناتج'
+        required: true
+        type: string
+        default: 'sm_x216b_tool'
+      android_api:
+        description: 'مستوى Android API المستهدف (SM-X216B Android 16 = API 36)'
+        required: true
+        type: string
+        default: '36'
+      link_mode:
+        description: 'نوع الربط للملف التنفيذي (pie موصى به لأندرويد)'
+        required: true
+        type: choice
+        default: 'pie'
+        options:
+          - pie
+          - static
+      run_kernel_analysis:
+        description: 'تشغيل مرحلة تحليل الكيرنل قبل بناء ملف C'
+        required: true
+        type: boolean
+        default: true
+
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'firmware/**'
+      - '.github/workflows/samsung-kernel-ndk.yml'
+
+permissions:
+  contents: read
+
+env:
+  DEFAULT_MODEL: 'SM-X216B'
+  DEFAULT_CSC: 'EGY'
+  DEFAULT_FIRMWARE: 'X216BXXSEEZK3/X216BOJMEEZK3/X216BXXSEEZK2/X216BXXSEEZK3'
+  DEFAULT_C_SOURCE: 'src/main.c'
+  DEFAULT_BINARY: 'sm_x216b_tool'
+  DEFAULT_API: '36'
+
+jobs:
+  analyze-kernel:
+    name: Analyze Samsung Kernel (SM-X216B)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_kernel_analysis }}
+    outputs:
+      has_kernel_header: ${{ steps.analysis.outputs.has_kernel_header }}
+      kernel_release: ${{ steps.analysis.outputs.kernel_release }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve effective parameters
+        id: cfg
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SOURCE_MODE="${{ inputs.source_mode }}"
+            DEVICE_MODEL="${{ inputs.device_model }}"
+            REGION_CSC="${{ inputs.region_csc }}"
+            FIRMWARE_VERSION="${{ inputs.firmware_version }}"
+            MANUAL_URL="${{ inputs.manual_url }}"
+            LOCAL_FILE="${{ inputs.local_file }}"
+            SHOULD_RUN="true"
+          else
+            # On push: run kernel analysis automatically only if a local boot.img / Image exists
+            DEVICE_MODEL="${DEFAULT_MODEL}"
+            REGION_CSC="${DEFAULT_CSC}"
+            FIRMWARE_VERSION="${DEFAULT_FIRMWARE}"
+            MANUAL_URL=""
+            if [ -f "firmware/boot.img" ]; then
+              SOURCE_MODE="local"
+              LOCAL_FILE="firmware/boot.img"
+              SHOULD_RUN="true"
+            elif [ -f "firmware/Image" ]; then
+              SOURCE_MODE="local"
+              LOCAL_FILE="firmware/Image"
+              SHOULD_RUN="true"
+            else
+              SOURCE_MODE="skip"
+              LOCAL_FILE=""
+              SHOULD_RUN="false"
+            fi
+          fi
+
+          {
+            echo "source_mode=${SOURCE_MODE}"
+            echo "device_model=${DEVICE_MODEL}"
+            echo "region_csc=${REGION_CSC}"
+            echo "firmware_version=${FIRMWARE_VERSION}"
+            echo "manual_url=${MANUAL_URL}"
+            echo "local_file=${LOCAL_FILE}"
+            echo "should_run=${SHOULD_RUN}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Effective source_mode=${SOURCE_MODE}, model=${DEVICE_MODEL}, csc=${REGION_CSC}, version=${FIRMWARE_VERSION}"
+
+      - name: Skip notice on push without local firmware
+        if: steps.cfg.outputs.should_run != 'true'
+        shell: bash
+        run: |
+          echo "No local firmware/boot.img or firmware/Image found on push event. Skipping kernel analysis and proceeding directly to Android NDK build."
+          echo "Tip: Trigger this workflow manually via workflow_dispatch (mode: auto or url) to fetch & analyze firmware."
+
+      - name: Install analysis dependencies
+        if: steps.cfg.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            lz4 zstd unzip p7zip-full file binutils-aarch64-linux-gnu python3-pip
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet lz4 zstandard \
+            git+https://github.com/marin-m/vmlinux-to-elf.git
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install samloader-rs (for auto Samsung FUS download)
+        if: steps.cfg.outputs.should_run == 'true' && steps.cfg.outputs.source_mode == 'auto'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          ASSET_URL=$(curl -fsSL "https://api.github.com/repos/topjohnwu/samloader-rs/releases/latest" \
+            | python3 -c 'import sys, json; rel=json.load(sys.stdin); print(next(a["browser_download_url"] for a in rel["assets"] if "linux-x86_64" in a["name"]))')
+          echo "Downloading samloader-rs from: ${ASSET_URL}"
+          curl -fL --retry 3 -o /tmp/samloader.zip "${ASSET_URL}"
+          unzip -oq /tmp/samloader.zip -d /tmp/samloader_extract
+          BIN_PATH=$(find /tmp/samloader_extract -type f -name 'samloader' | head -n 1)
+          chmod +x "${BIN_PATH}"
+          mv "${BIN_PATH}" "$HOME/.local/bin/samloader"
+          rm -rf /tmp/samloader.zip /tmp/samloader_extract
+          "$HOME/.local/bin/samloader" --version
+
+      - name: Fetch firmware & extract boot/kernel image
+        if: steps.cfg.outputs.should_run == 'true'
+        shell: bash
+        env:
+          SOURCE_MODE: ${{ steps.cfg.outputs.source_mode }}
+          DEVICE_MODEL: ${{ steps.cfg.outputs.device_model }}
+          REGION_CSC: ${{ steps.cfg.outputs.region_csc }}
+          FIRMWARE_VERSION: ${{ steps.cfg.outputs.firmware_version }}
+          MANUAL_URL: ${{ steps.cfg.outputs.manual_url }}
+          LOCAL_FILE: ${{ steps.cfg.outputs.local_file }}
+          WORK_DIR: work
+        run: |
+          chmod +x scripts/fetch_firmware.sh
+          ./scripts/fetch_firmware.sh
+
+      - name: Analyze Samsung kernel (boot.img, ikconfig, kallsyms, vmlinux-to-elf, security/KMI)
+        id: analysis
+        if: steps.cfg.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          python3 scripts/analyze_kernel.py \
+            --input-dir work/extracted \
+            --output-dir analysis \
+            --model "${{ steps.cfg.outputs.device_model }}" \
+            --csc "${{ steps.cfg.outputs.region_csc }}" \
+            --firmware "${{ steps.cfg.outputs.firmware_version }}"
+
+          if [ -f "analysis/kernel_info.h" ]; then
+            echo "has_kernel_header=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_kernel_header=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          KREL=$(python3 -c 'import json; d=json.load(open("analysis/summary.json")); print(d.get("kernel", {}).get("release", "unknown"))')
+          echo "kernel_release=${KREL}" >> "$GITHUB_OUTPUT"
+
+          if [ -f "analysis/report.md" ]; then
+            cat analysis/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload kernel analysis report & symbols
+        if: steps.cfg.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-x216b-kernel-analysis
+          retention-days: 14
+          path: |
+            analysis/report.md
+            analysis/summary.json
+            analysis/kernel_info.h
+            analysis/ikconfig.txt
+            analysis/kallsyms.txt
+            analysis/boot_info.json
+            analysis/strings_highlights.txt
+
+      - name: Upload vmlinux.elf (for Ghidra / IDA / objdump)
+        if: steps.cfg.outputs.should_run == 'true' && hashFiles('analysis/vmlinux.elf') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-x216b-vmlinux-elf
+          retention-days: 7
+          path: analysis/vmlinux.elf
+
+  build-ndk:
+    name: Build C Binary with Android NDK (arm64-v8a)
+    runs-on: ubuntu-latest
+    needs: analyze-kernel
+    if: always() && (needs.analyze-kernel.result == 'success' || needs.analyze-kernel.result == 'skipped')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download generated kernel_info.h (if available)
+        if: needs.analyze-kernel.outputs.has_kernel_header == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: sm-x216b-kernel-analysis
+          path: analysis
+
+      - name: Locate or install Android NDK
+        id: ndk
+        shell: bash
+        run: |
+          NDK_DIR=""
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            NDK_DIR="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            NDK_DIR="${ANDROID_NDK_HOME}"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk" ]; then
+            NDK_DIR=$(ls -d "${ANDROID_SDK_ROOT}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            echo "Installing Android NDK via sdkmanager..."
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            SDKMGR=$(find "${SDK_ROOT}" -name sdkmanager 2>/dev/null | head -n 1)
+            yes | "${SDKMGR}" --install "ndk;28.0.13004108" >/dev/null
+            NDK_DIR="${SDK_ROOT}/ndk/28.0.13004108"
+          fi
+
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TARGET_API="${{ github.event_name == 'workflow_dispatch' && inputs.android_api || env.DEFAULT_API }}"
+
+          # Pick exact requested API or fall back to highest supported API <= requested
+          SELECTED_CLANG=""
+          SELECTED_API=""
+          for api in $(seq "${TARGET_API}" -1 21); do
+            if [ -x "${TOOLCHAIN}/aarch64-linux-android${api}-clang" ]; then
+              SELECTED_CLANG="${TOOLCHAIN}/aarch64-linux-android${api}-clang"
+              SELECTED_API="${api}"
+              break
+            fi
+          done
+
+          if [ -z "${SELECTED_CLANG}" ]; then
+            echo "::error::Could not find aarch64-linux-android*-clang in ${TOOLCHAIN}"
+            ls -la "${TOOLCHAIN}"
+            exit 1
+          fi
+
+          echo "Using NDK: ${NDK_DIR}"
+          echo "Selected compiler: ${SELECTED_CLANG} (API ${SELECTED_API}, requested ${TARGET_API})"
+          "${SELECTED_CLANG}" --version
+
+          {
+            echo "ndk_dir=${NDK_DIR}"
+            echo "toolchain=${TOOLCHAIN}"
+            echo "clang=${SELECTED_CLANG}"
+            echo "api=${SELECTED_API}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compile C source for arm64-v8a
+        id: build
+        shell: bash
+        run: |
+          C_SRC="${{ github.event_name == 'workflow_dispatch' && inputs.c_source || env.DEFAULT_C_SOURCE }}"
+          OUT_NAME="${{ github.event_name == 'workflow_dispatch' && inputs.output_binary || env.DEFAULT_BINARY }}"
+          LINK_MODE="${{ github.event_name == 'workflow_dispatch' && inputs.link_mode || 'pie' }}"
+          MODEL="${{ github.event_name == 'workflow_dispatch' && inputs.device_model || env.DEFAULT_MODEL }}"
+          CSC="${{ github.event_name == 'workflow_dispatch' && inputs.region_csc || env.DEFAULT_CSC }}"
+          FW="${{ github.event_name == 'workflow_dispatch' && inputs.firmware_version || env.DEFAULT_FIRMWARE }}"
+
+          if [ ! -f "${C_SRC}" ]; then
+            echo "::error::C source file not found: ${C_SRC}"
+            exit 1
+          fi
+
+          mkdir -p build
+
+          EXTRA_FLAGS=(
+            -O2
+            -Wall
+            -Wextra
+            -march=armv8.2-a
+            "-DTARGET_DEVICE_MODEL=\"${MODEL}\""
+            "-DTARGET_REGION_CSC=\"${CSC}\""
+            "-DTARGET_FIRMWARE_VERSION=\"${FW}\""
+            "-DTARGET_ANDROID_API=${{ steps.ndk.outputs.api }}"
+          )
+
+          if [ -f "analysis/kernel_info.h" ]; then
+            EXTRA_FLAGS+=(-Ianalysis -DHAVE_KERNEL_INFO_H)
+          fi
+
+          if [ "${LINK_MODE}" = "static" ]; then
+            LINK_FLAGS=(-static)
+          else
+            LINK_FLAGS=(-fPIE -pie)
+          fi
+
+          echo "Compiling ${C_SRC} -> build/${OUT_NAME} (link_mode=${LINK_MODE})..."
+          "${{ steps.ndk.outputs.clang }}" \
+            "${EXTRA_FLAGS[@]}" \
+            "${LINK_FLAGS[@]}" \
+            "${C_SRC}" \
+            -o "build/${OUT_NAME}-unstripped"
+
+          cp "build/${OUT_NAME}-unstripped" "build/${OUT_NAME}"
+          "${{ steps.ndk.outputs.toolchain }}/llvm-strip" "build/${OUT_NAME}"
+
+          echo "=== Binary Verification ==="
+          file "build/${OUT_NAME}"
+          "${{ steps.ndk.outputs.toolchain }}/llvm-readelf" -h "build/${OUT_NAME}"
+          sha256sum "build/${OUT_NAME}" "build/${OUT_NAME}-unstripped" | tee build/SHA256SUMS.txt
+
+          {
+            echo "binary_name=${OUT_NAME}"
+            echo "link_mode=${LINK_MODE}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Android NDK C Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Device | \`${MODEL}\` (\`${CSC}\`) |"
+            echo "| Firmware | \`${FW}\` |"
+            echo "| Source | \`${C_SRC}\` |"
+            echo "| ABI / API | \`arm64-v8a\` / Android API \`${{ steps.ndk.outputs.api }}\` |"
+            echo "| Link Mode | \`${LINK_MODE}\` |"
+            echo "| Kernel Header Included | \`$( [ -f analysis/kernel_info.h ] && echo yes || echo no )\` |"
+            echo "| Output Binary | \`build/${OUT_NAME}\` ($(stat -c%s "build/${OUT_NAME}") bytes) |"
+            echo ""
+            echo '```text'
+            file "build/${OUT_NAME}"
+            cat build/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compiled Android arm64-v8a binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-x216b-ndk-binary-${{ steps.build.outputs.binary_name }}
+          retention-days: 30
+          path: |
+            build/${{ steps.build.outputs.binary_name }}
+            build/${{ steps.build.outputs.binary_name }}-unstripped
+            build/SHA256SUMS.txt

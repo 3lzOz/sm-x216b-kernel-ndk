@@ -1,0 +1,9 @@
+work/
+analysis/
+build/
+*.tar
+*.tar.md5
+*.zip
+*.lz4
+*.elf
+!firmware/.gitkeep
