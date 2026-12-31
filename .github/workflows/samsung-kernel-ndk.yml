@@ -222,20 +222,24 @@ jobs:
         if: steps.cfg.outputs.should_run == 'true'
         shell: bash
         run: |
+          set +e
+          set +o pipefail
           VMLINUX="analysis/vmlinux.elf"
           KALLSYMS="analysis/kallsyms.txt"
+          mkdir -p analysis
           {
             echo "=== SYMBOLS ==="
             if [ -f "$KALLSYMS" ]; then
-              grep -iE "do_timer_create|selinux_state|panic_on_warn|posix_timers|cred_jar|usermodehelper|orderly_poweroff|poweroff_cmd|init_cred|rb_erase" "$KALLSYMS" | head -n 80 || true
+              grep -iE "do_timer_create|selinux_state|panic_on_warn|posix_timers|cred_jar|usermodehelper|orderly_poweroff|poweroff_cmd|init_cred|rb_erase" "$KALLSYMS" | head -n 80
             else
               echo "kallsyms.txt not found"
             fi
             echo "=== DISASM do_timer_create ==="
             if [ -f "$VMLINUX" ]; then
-              SYM=$(aarch64-linux-gnu-nm "$VMLINUX" 2>/dev/null | awk '$3 ~ /^do_timer_create(\.\vert{}$)/ {print $3; exit}')
+              SYM=$(aarch64-linux-gnu-nm "$VMLINUX" 2>/dev/null | grep " [tT] do_timer_create" | grep -w "do_timer_create" | head -n 1 | tr -s ' ' | cut -d' ' -f3)
+              echo "Matched symbol: ${SYM:-none}"
               if [ -n "$SYM" ]; then
-                aarch64-linux-gnu-objdump -d --disassemble="$SYM" "$VMLINUX"
+                aarch64-linux-gnu-objdump -d --disassemble="$SYM" "$VMLINUX" 2>&1
               else
                 echo "Symbol do_timer_create not found"
               fi
@@ -254,6 +258,7 @@ jobs:
             head -n 150 analysis/check_offsets.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
 
       - name: Upload check_offsets.txt
         if: steps.cfg.outputs.should_run == 'true' && hashFiles('analysis/check_offsets.txt') != ''
@@ -316,7 +321,14 @@ jobs:
             NDK_DIR=$(ls -d "${ANDROID_SDK_ROOT}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
           fi
 
-          if [ -z "${NDK_DIR}" ] \vert{}\vert{} [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+          NEED_NDK=0
+          if [ -z "${NDK_DIR}" ]; then
+            NEED_NDK=1
+          elif [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            NEED_NDK=1
+          fi
+
+          if [ "${NEED_NDK}" = "1" ]; then
             echo "Installing Android NDK via sdkmanager..."
             SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
             SDKMGR=$(find "${SDK_ROOT}" -name sdkmanager 2>/dev/null | head -n 1)
@@ -408,6 +420,7 @@ jobs:
           file "build/${OUT_NAME}"
           "${{ steps.ndk.outputs.toolchain }}/llvm-readelf" -h "build/${OUT_NAME}"
           sha256sum "build/${OUT_NAME}" "build/${OUT_NAME}-unstripped" | tee build/SHA256SUMS.txt
+          BIN_SIZE=$(wc -c "build/${OUT_NAME}" | cut -d' ' -f1)
 
           {
             echo "binary_name=${OUT_NAME}"
@@ -425,7 +438,7 @@ jobs:
             echo "| ABI / API | \`arm64-v8a\` / Android API \`${{ steps.ndk.outputs.api }}\` |"
             echo "| Link Mode | \`${LINK_MODE}\` |"
             echo "| Kernel Header Included | \`$( [ -f analysis/kernel_info.h ] && echo yes || echo no )\` |"
-            echo "| Output Binary | \`build/${OUT_NAME}\` ($(stat -c\%s "build/${OUT_NAME}") bytes) |"
+            echo "| Output Binary | \`build/${OUT_NAME}\` (${BIN_SIZE} bytes) |"
             echo ""
             echo '```text'
             file "build/${OUT_NAME}"
