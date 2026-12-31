@@ -156,7 +156,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            lz4 zstd unzip p7zip-full file binutils-aarch64-linux-gnu python3-pip
+            lz4 zstd unzip p7zip-full file binutils-aarch64-linux-gnu dwarves python3-pip
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet lz4 zstandard \
             git+https://github.com/marin-m/vmlinux-to-elf.git
@@ -218,6 +218,51 @@ jobs:
             cat analysis/report.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Dump target functions and symbols
+        if: steps.cfg.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          VMLINUX="analysis/vmlinux.elf"
+          KALLSYMS="analysis/kallsyms.txt"
+          {
+            echo "=== SYMBOLS ==="
+            if [ -f "$KALLSYMS" ]; then
+              grep -iE "do_timer_create|selinux_state|panic_on_warn|posix_timers|cred_jar|usermodehelper|orderly_poweroff|poweroff_cmd|init_cred|rb_erase" "$KALLSYMS" | head -n 80 || true
+            else
+              echo "kallsyms.txt not found"
+            fi
+            echo "=== DISASM do_timer_create ==="
+            if [ -f "$VMLINUX" ]; then
+              SYM=$(aarch64-linux-gnu-nm "$VMLINUX" 2>/dev/null | awk '$3 ~ /^do_timer_create(\.\vert{}$)/ {print $3; exit}')
+              if [ -n "$SYM" ]; then
+                aarch64-linux-gnu-objdump -d --disassemble="$SYM" "$VMLINUX"
+              else
+                echo "Symbol do_timer_create not found"
+              fi
+              echo "=== BTF STRUCTS ==="
+              pahole -C k_itimer "$VMLINUX" 2>/dev/null || true
+              pahole -C cred "$VMLINUX" 2>/dev/null || true
+            else
+              echo "vmlinux.elf not found"
+            fi
+          } > analysis/check_offsets.txt
+
+          {
+            echo ""
+            echo "### Target Function Check"
+            echo '```text'
+            head -n 150 analysis/check_offsets.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload check_offsets.txt
+        if: steps.cfg.outputs.should_run == 'true' && hashFiles('analysis/check_offsets.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-offsets
+          retention-days: 14
+          path: analysis/check_offsets.txt
+
       - name: Upload kernel analysis report & symbols
         if: steps.cfg.outputs.should_run == 'true'
         uses: actions/upload-artifact@v4
@@ -271,7 +316,7 @@ jobs:
             NDK_DIR=$(ls -d "${ANDROID_SDK_ROOT}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
           fi
 
-          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+          if [ -z "${NDK_DIR}" ] \vert{}\vert{} [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
             echo "Installing Android NDK via sdkmanager..."
             SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
             SDKMGR=$(find "${SDK_ROOT}" -name sdkmanager 2>/dev/null | head -n 1)
@@ -300,7 +345,7 @@ jobs:
           fi
 
           echo "Using NDK: ${NDK_DIR}"
-          echo "Selected compiler: ${SELECTED_CLANG} (API ${SELECTED_API}, requested ${TARGET_API})"
+          echo "Selected compiler: ${SELECTED_CLANG} (API ${SELECTED_API}, requested${TARGET_API})"
           "${SELECTED_CLANG}" --version
 
           {
@@ -380,7 +425,7 @@ jobs:
             echo "| ABI / API | \`arm64-v8a\` / Android API \`${{ steps.ndk.outputs.api }}\` |"
             echo "| Link Mode | \`${LINK_MODE}\` |"
             echo "| Kernel Header Included | \`$( [ -f analysis/kernel_info.h ] && echo yes || echo no )\` |"
-            echo "| Output Binary | \`build/${OUT_NAME}\` ($(stat -c%s "build/${OUT_NAME}") bytes) |"
+            echo "| Output Binary | \`build/${OUT_NAME}\` ($(stat -c\%s "build/${OUT_NAME}") bytes) |"
             echo ""
             echo '```text'
             file "build/${OUT_NAME}"
